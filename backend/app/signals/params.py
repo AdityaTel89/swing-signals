@@ -32,3 +32,6 @@ class Params:
     # Target rule: "swing_high" (20-day high) or "fixed_r" (entry + target_r * risk)
     target_mode: str = "swing_high"
     target_r: float = 2.0
+
+    # Expiry
+    max_chase_risk_frac: float = 0.25   # skip if the open is above entry + 25% of the risk

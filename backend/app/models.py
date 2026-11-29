@@ -1,6 +1,8 @@
 import datetime as dt
 
-from sqlalchemy import BigInteger, Boolean, Date, Float, ForeignKey, Integer, String
+from sqlalchemy import (
+    BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -35,3 +37,38 @@ class DailyCandle(Base):
     low: Mapped[float] = mapped_column(Float)
     close: Mapped[float] = mapped_column(Float)
     volume: Mapped[int] = mapped_column(BigInteger)
+
+class Signal(Base):
+    __tablename__ = "signals"
+    __table_args__ = (UniqueConstraint("signal_date", "symbol", "setup", "target_mode"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    signal_date: Mapped[dt.date] = mapped_column(Date, index=True)
+    symbol: Mapped[str] = mapped_column(String, index=True)
+    setup: Mapped[str] = mapped_column(String, default="pullback")
+    target_mode: Mapped[str] = mapped_column(String)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)  # filled in Step 6
+    entry: Mapped[float] = mapped_column(Float)
+    stop: Mapped[float] = mapped_column(Float)
+    target: Mapped[float] = mapped_column(Float)
+    rr: Mapped[float] = mapped_column(Float)
+    quantity: Mapped[int] = mapped_column(Integer)
+    position_value: Mapped[float] = mapped_column(Float)
+    risk_amount: Mapped[float] = mapped_column(Float)
+    affordable: Mapped[bool] = mapped_column(Boolean)
+    note: Mapped[str] = mapped_column(String, default="")
+    max_buy_price: Mapped[float] = mapped_column(Float)
+    valid_until: Mapped[dt.date] = mapped_column(Date)
+    reasons: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of strings
+
+
+class ScanRun(Base):
+    __tablename__ = "scan_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scan_date: Mapped[dt.date] = mapped_column(Date, index=True)
+    target_mode: Mapped[str] = mapped_column(String)
+    market_ok: Mapped[bool] = mapped_column(Boolean)
+    candidates: Mapped[int] = mapped_column(Integer)
+    affordable: Mapped[int] = mapped_column(Integer)
+    run_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)

@@ -1,25 +1,23 @@
 import argparse
 from datetime import date, timedelta
 
+import pandas as pd
 from sqlalchemy import select
 
-from .db import DATA_DIR, Base, SessionLocal, engine
 from .data import service, validate
+from .db import DATA_DIR, Base, SessionLocal, engine
 from .models import DailyCandle, Instrument
-
 from .signals import indicators as ind
-from .signals.loader import load_candles
-
+from .signals.diagnose import run_diagnose
 from .signals.filters import evaluate_latest
 from .signals.funnel import run_funnel
+from .signals.loader import load_candles
 from .signals.params import Params
-
-import pandas as pd
-
+from .signals.scan import run_scan
 from .signals.setups import find_signals
 from .signals.stats import run_pullback_stats
 
-from .signals.diagnose import run_diagnose
+from .signals.chart import build_chart
 
 
 def inspect(db, symbol: str, day: str):
@@ -46,6 +44,10 @@ def inspect(db, symbol: str, day: str):
 
 def main():
     p = argparse.ArgumentParser(prog="app.cli")
+    p.add_argument(
+        "--target", choices=["swing_high", "fixed_r"], default="swing_high",
+        help="target rule for the signal commands; put it BEFORE the command name",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     li = sub.add_parser("load-instruments", help="load Nifty 200 from CSV")
@@ -77,10 +79,21 @@ def main():
     pb.add_argument("--rows", type=int, default=10)
 
     sub.add_parser("pullback-stats", help="how often the pullback rules fire")
-
     sub.add_parser("diagnose", help="which rule removes the most candidates")
 
+    sc = sub.add_parser("scan", help="signals for a day, with position sizes")
+    sc.add_argument("--date", help="scan a past date (YYYY-MM-DD) instead of the latest")
+    sc.add_argument("--no-save", action="store_true", help="do not write to the signals table")
+    sc.add_argument("--reasons", action="store_true", help="print why each signal fired")
+
+    ch = sub.add_parser("chart", help="write an HTML chart for one stock")
+    ch.add_argument("symbol")
+    ch.add_argument("--days", type=int, default=250, help="candles to show (default 250)")
+    ch.add_argument("--date", help="centre the chart on this date and draw its trade plan (YYYY-MM-DD)")
+    ch.add_argument("--no-open", action="store_true", help="write the file but do not open the browser")
+
     args = p.parse_args()
+    params = Params(target_mode=args.target)
     Base.metadata.create_all(bind=engine)
 
     with SessionLocal() as db:
@@ -108,14 +121,14 @@ def main():
         elif args.cmd == "filters":
             df = ind.add_indicators(load_candles(db, args.symbol.upper()))
             index_df = ind.add_indicators(load_candles(db, "NIFTY50"))
-            for name, ok in evaluate_latest(df, index_df, Params()).items():
+            for name, ok in evaluate_latest(df, index_df, params).items():
                 print(f"{name:<20}{'PASS' if ok else 'fail'}")
         elif args.cmd == "funnel":
-            run_funnel(db)
+            run_funnel(db, params)
         elif args.cmd == "pullback":
             df = ind.add_indicators(load_candles(db, args.symbol.upper()))
             index_df = ind.add_indicators(load_candles(db, "NIFTY50"))
-            checks, plan = find_signals(df, index_df, Params())
+            checks, plan = find_signals(df, index_df, params)
             if args.date:
                 day = pd.Timestamp(args.date)
                 if day not in checks.index:
@@ -127,9 +140,14 @@ def main():
                 hits = plan[plan["signal"]].drop(columns="signal").tail(args.rows)
                 print(hits.round(2).to_string() if not hits.empty else "No signals found.")
         elif args.cmd == "pullback-stats":
-            run_pullback_stats(db)
+            run_pullback_stats(db, params)
         elif args.cmd == "diagnose":
-            run_diagnose(db)
+            run_diagnose(db, params)
+        elif args.cmd == "scan":
+            run_scan(db, params, args.date, save=not args.no_save, show_reasons=args.reasons)
+        elif args.cmd == "chart":
+            path = build_chart(db, args.symbol, params, args.days, args.date, open_browser=not args.no_open)
+            print(f"Chart written to {path}")
 
 
 if __name__ == "__main__":
