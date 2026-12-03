@@ -72,3 +72,41 @@ class ScanRun(Base):
     candidates: Mapped[int] = mapped_column(Integer)
     affordable: Mapped[int] = mapped_column(Integer)
     run_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+class BacktestRun(Base):
+    __tablename__ = "backtest_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    kind: Mapped[str] = mapped_column(String)            # unconstrained or portfolio
+    label: Mapped[str] = mapped_column(String, default="")
+    target_mode: Mapped[str] = mapped_column(String)
+    years: Mapped[int] = mapped_column(Integer)
+    data_end: Mapped[dt.date] = mapped_column(Date)      # last candle date the run used
+    trade_count: Mapped[int] = mapped_column(Integer)
+    params_json: Mapped[str] = mapped_column(Text, default="{}")
+    summary_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class BacktestTrade(Base):
+    __tablename__ = "backtest_trades"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("backtest_runs.id"), index=True)
+    symbol: Mapped[str] = mapped_column(String)
+    signal_date: Mapped[dt.date] = mapped_column(Date)
+    entry_date: Mapped[dt.date] = mapped_column(Date)
+    exit_date: Mapped[dt.date] = mapped_column(Date)
+    exit_reason: Mapped[str] = mapped_column(String)
+    qty: Mapped[int] = mapped_column(Integer)
+    entry_fill: Mapped[float] = mapped_column(Float)
+    stop: Mapped[float] = mapped_column(Float)
+    exit_price: Mapped[float] = mapped_column(Float)
+    holding_days: Mapped[int] = mapped_column(Integer)
+    risk_amount: Mapped[float] = mapped_column(Float)
+    gross: Mapped[float] = mapped_column(Float)
+    slippage: Mapped[float] = mapped_column(Float)
+    fees: Mapped[float] = mapped_column(Float)
+    net: Mapped[float] = mapped_column(Float)
+    r_gross: Mapped[float] = mapped_column(Float)
+    r_net: Mapped[float] = mapped_column(Float)

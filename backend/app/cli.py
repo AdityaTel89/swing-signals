@@ -1,13 +1,18 @@
 import argparse
+import dataclasses
+import json
 from datetime import date, timedelta
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from .backtest.costs import Costs
 from .backtest.portfolio import run_portfolio_report
-from .backtest.runner import print_summary, run_backtest
+from .backtest.report import compute_metrics, print_metrics
+from .backtest.runner import run_backtest
 from .backtest.simulator import UNCONSTRAINED
+from .backtest.store import list_runs, load_run, save_run
+from .backtest.validation import default_variants, print_variant_table, run_variants
 from .data import service, validate
 from .db import DATA_DIR, Base, SessionLocal, engine
 from .models import DailyCandle, Instrument
@@ -62,6 +67,7 @@ def main():
     bf.add_argument("--symbol")
     bf.add_argument("--limit", type=int)
     bf.add_argument("--pause", type=float, default=1.0)
+    bf.add_argument("--full", action="store_true", help="download the full history again for the selected stocks")
 
     sub.add_parser("validate", help="run data quality checks")
 
@@ -101,6 +107,7 @@ def main():
     bt.add_argument("--years", type=int, default=5)
     bt.add_argument("--slippage", type=float, default=Costs().slippage_pct, help="percent per side")
     bt.add_argument("--no-csv", action="store_true", help="do not write the trades file")
+    bt.add_argument("--no-save", action="store_true", help="do not save the run in the database")
 
     pr = sub.add_parser("portfolio", help="small-capital portfolio simulation, several capital levels")
     pr.add_argument("--capital", type=float, nargs="+", default=[10000, 25000, 50000, 100000, 250000])
@@ -111,6 +118,17 @@ def main():
     pr.add_argument("--slippage", type=float, default=Costs().slippage_pct, help="percent per side")
     pr.add_argument("--no-csv", action="store_true", help="do not write the trades files")
 
+    vr = sub.add_parser("variants", help="compare strategy variants in the in-sample or out-of-sample period")
+    vr.add_argument("--period", choices=["is", "oos"], default="is")
+    vr.add_argument("--variants", nargs="+", help="variant names (required for --period oos)")
+    vr.add_argument("--years", type=int, default=5)
+    vr.add_argument("--slippage", type=float, default=Costs().slippage_pct, help="percent per side")
+    vr.add_argument("--no-save", action="store_true", help="do not save the variants as backtest runs")
+
+    sub.add_parser("runs", help="list saved backtest runs")
+    rp = sub.add_parser("report", help="print a saved backtest run")
+    rp.add_argument("run_id", type=int)
+
     args = p.parse_args()
     params = Params(target_mode=args.target)
     Base.metadata.create_all(bind=engine)
@@ -120,7 +138,7 @@ def main():
             n = service.load_instruments(db, args.csv)
             print(f"Loaded {n} stocks plus the index.")
         elif args.cmd == "backfill":
-            failed = service.sync_all(db, args.symbol, args.limit, args.pause)
+            failed = service.sync_all(db, args.symbol, args.limit, args.pause, force_full=args.full)
             print(f"\nDone. {len(failed)} problem(s).")
             for sym, why in failed:
                 print(f"  {sym}: {why}")
@@ -170,18 +188,84 @@ def main():
         elif args.cmd == "backtest":
             costs = Costs(slippage_pct=args.slippage)
             trades, skipped = run_backtest(db, params, costs, UNCONSTRAINED, years=args.years)
-            print_summary(trades, skipped, f"target rule {params.target_mode}, slippage {args.slippage}% per side")
-            if not args.no_csv and not trades.empty:
-                BACKTEST_DIR.mkdir(exist_ok=True)
-                path = BACKTEST_DIR / f"trades_{params.target_mode}.csv"
-                trades.to_csv(path, index=False)
-                print(f"\nTrades written to {path}")
+            title = f"target rule {params.target_mode}, slippage {args.slippage}% per side"
+            metrics = compute_metrics(trades)
+            print_metrics(metrics, title, skipped)
+            if not trades.empty:
+                if not args.no_csv:
+                    BACKTEST_DIR.mkdir(exist_ok=True)
+                    path = BACKTEST_DIR / f"trades_{params.target_mode}.csv"
+                    trades.to_csv(path, index=False)
+                    print(f"\nTrades written to {path}")
+                if not args.no_save:
+                    run_id = save_run(
+                        db, "unconstrained", title, params.target_mode,
+                        {
+                            "params": dataclasses.asdict(params),
+                            "costs": dataclasses.asdict(costs),
+                            "budget": dataclasses.asdict(UNCONSTRAINED),
+                            "skipped": dict(skipped),
+                        },
+                        args.years, db.scalar(select(func.max(DailyCandle.date))), metrics, trades,
+                    )
+                    print(f"Saved as backtest run {run_id}  (python -m app.cli report {run_id})")
         elif args.cmd == "portfolio":
             run_portfolio_report(
                 db, params, Costs(slippage_pct=args.slippage), args.capital, args.risk_pct,
                 args.max_positions, args.runs, args.years,
                 out_dir=None if args.no_csv else BACKTEST_DIR,
             )
+        elif args.cmd == "variants":
+            available = default_variants()
+            names = args.variants or [v.name for v in available]
+            unknown = [n for n in names if n not in {v.name for v in available}]
+            if args.period == "oos" and not args.variants:
+                print(
+                    "The out-of-sample period is looked at once, for variants chosen from the in-sample table.\n"
+                    "Name them, for example: python -m app.cli variants --period oos --variants fixed_r_2.0"
+                )
+            elif unknown:
+                print(f"Unknown variant(s): {unknown}. Available: {[v.name for v in available]}")
+            else:
+                chosen = [v for v in available if v.name in names]
+                costs = Costs(slippage_pct=args.slippage)
+                results, skipped, bounds = run_variants(db, chosen, args.period, costs, years=args.years)
+                print_variant_table(results, chosen, args.period, bounds)
+                if not args.no_save:
+                    data_end = db.scalar(select(func.max(DailyCandle.date)))
+                    for v in chosen:
+                        t = results[v.name]
+                        if t.empty:
+                            continue
+                        save_run(
+                            db, "variant", f"variant {v.name} | {args.period}", v.params.target_mode,
+                            {
+                                "params": dataclasses.asdict(v.params), "max_hold": v.max_hold,
+                                "period": args.period, "bounds": [str(bounds[0]), str(bounds[1])],
+                                "costs": dataclasses.asdict(costs), "budget": dataclasses.asdict(UNCONSTRAINED),
+                                "skipped": dict(skipped[v.name]),
+                            },
+                            args.years, data_end, compute_metrics(t), t,
+                        )
+                    print("\nEach variant was saved as a backtest run (see: python -m app.cli runs).")
+        elif args.cmd == "runs":
+            runs = list_runs(db)
+            if not runs:
+                print("No saved runs.")
+            for r in runs:
+                exp = json.loads(r.summary_json).get("expectancy_net_r")
+                exp_s = f"{exp:+.3f}R" if exp is not None else "n/a"
+                print(
+                    f"{r.id:>4}  {r.created_at:%Y-%m-%d %H:%M}  {r.kind:<14}{r.target_mode:<11}"
+                    f"trades {r.trade_count:>4}  expectancy {exp_s:>9}  {r.label}"
+                )
+        elif args.cmd == "report":
+            run, trades = load_run(db, args.run_id)
+            if run is None:
+                print(f"No saved run with id {args.run_id}. Use: python -m app.cli runs")
+            else:
+                print(f"Run {run.id}, saved {run.created_at:%Y-%m-%d %H:%M}, data up to {run.data_end}, {run.years} years\n")
+                print_metrics(compute_metrics(trades), run.label)
 
 
 if __name__ == "__main__":

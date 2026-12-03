@@ -3,7 +3,7 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -11,7 +11,8 @@ from ..models import DailyCandle, Instrument
 from .source_yahoo import fetch_daily
 
 BACKFILL_YEARS = 6
-REFETCH_TOLERANCE = 0.001  # 0.1%: a bigger change means Yahoo re-adjusted history
+LOOKBACK_DAYS = 400        # compare this much stored history with Yahoo's current version
+REFETCH_TOLERANCE = 0.001  # 0.1%: a bigger difference means Yahoo re-adjusted its history
 INDEXES = [("NIFTY50", "^NSEI", "Nifty 50")]
 
 
@@ -66,38 +67,54 @@ def _upsert(db: Session, inst: Instrument, df) -> int:
     return len(rows)
 
 
-def sync_instrument(db: Session, inst: Instrument) -> tuple[int, str]:
-    """Returns (rows written, mode). Modes: backfill, updated, refetched, no data."""
+def sync_instrument(db: Session, inst: Instrument, force_full: bool = False) -> tuple[int, str]:
+    """Returns (rows written, mode). Modes: backfill, updated, REFETCHED..., no data.
+
+    The daily update fetches the last LOOKBACK_DAYS of history and compares it with what is
+    stored. If Yahoo's closes differ anywhere (a split, bonus or dividend re-adjusts ALL older
+    prices), the stock's full history is downloaded again."""
     full_start = date.today() - timedelta(days=365 * BACKFILL_YEARS)
+    last_date = db.scalar(
+        select(func.max(DailyCandle.date)).where(DailyCandle.instrument_id == inst.id)
+    )
 
-    last = db.execute(
-        select(DailyCandle.date, DailyCandle.close)
-        .where(DailyCandle.instrument_id == inst.id)
-        .order_by(DailyCandle.date.desc())
-        .limit(1)
-    ).first()
-
-    if last is None:
+    if last_date is None or force_full:
         df = fetch_daily(inst.yf_symbol, full_start)
-        return (_upsert(db, inst, df), "backfill") if not df.empty else (0, "no data")
+        if df.empty:
+            return 0, "no data"
+        return _upsert(db, inst, df), ("backfill" if last_date is None else "REFETCHED: forced full refresh")
 
-    last_date, last_close = last
-    df = fetch_daily(inst.yf_symbol, last_date)  # re-fetch the last day too
+    check_start = last_date - timedelta(days=LOOKBACK_DAYS)
+    df = fetch_daily(inst.yf_symbol, check_start)
     if df.empty:
         return 0, "no data"
 
-    same_day = df[df["date"] == last_date]
-    if not same_day.empty:
-        new_close = float(same_day["close"].iloc[0])
-        if abs(new_close / last_close - 1) > REFETCH_TOLERANCE:
-            # Yahoo changed past prices (split, bonus, dividend): take everything again
-            df = fetch_daily(inst.yf_symbol, full_start)
-            return _upsert(db, inst, df), "REFETCHED: adjusted prices changed"
+    stored = dict(
+        db.execute(
+            select(DailyCandle.date, DailyCandle.close).where(
+                DailyCandle.instrument_id == inst.id, DailyCandle.date >= check_start
+            )
+        ).all()
+    )
+    worst, worst_date = 0.0, None
+    for d, new_close in zip(df["date"], df["close"]):
+        old = stored.get(d)
+        if old and old > 0:
+            diff = abs(float(new_close) / old - 1)
+            if diff > worst:
+                worst, worst_date = diff, d
 
-    return _upsert(db, inst, df), "updated"
+    if worst > REFETCH_TOLERANCE:
+        df = fetch_daily(inst.yf_symbol, full_start)
+        if df.empty:
+            return 0, "no data"
+        return _upsert(db, inst, df), f"REFETCHED: stored prices differed from Yahoo's by up to {worst:.1%} (e.g. {worst_date})"
+
+    return _upsert(db, inst, df[df["date"] >= last_date]), "updated"
 
 
-def sync_all(db: Session, symbol: str | None = None, limit: int | None = None, pause: float = 1.0):
+def sync_all(db: Session, symbol: str | None = None, limit: int | None = None,
+             pause: float = 1.0, force_full: bool = False):
     q = select(Instrument).where(Instrument.active.is_(True))
     if symbol:
         q = q.where(Instrument.symbol == symbol)
@@ -108,7 +125,7 @@ def sync_all(db: Session, symbol: str | None = None, limit: int | None = None, p
     failed = []
     for n, inst in enumerate(insts, 1):
         try:
-            added, mode = sync_instrument(db, inst)
+            added, mode = sync_instrument(db, inst, force_full)
             print(f"[{n}/{len(insts)}] {inst.symbol}: {added} rows ({mode})")
             if added == 0:
                 failed.append((inst.symbol, "no data returned"))

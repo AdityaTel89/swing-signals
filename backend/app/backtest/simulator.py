@@ -20,8 +20,9 @@ class Budget:
 UNCONSTRAINED = Budget(capital=10_000_000.0)
 
 
-def _walk(o, h, l, c, j, stop, target):
-    """From the entry candle j onward: returns (exit index, exit price, reason)."""
+def _walk(o, h, l, c, j, stop, target, max_hold=None):
+    """From the entry candle j onward: returns (exit index, exit price, reason).
+    max_hold is an optional time stop: exit at the close max_hold trading days after entry."""
     n = len(o)
     for k in range(j, n):
         if k > j:  # a gap at the open of a later day fills at the open
@@ -33,19 +34,13 @@ def _walk(o, h, l, c, j, stop, target):
             return k, stop, ("stop_both" if h[k] >= target else "stop")
         if h[k] >= target:
             return k, target, "target"
+        if max_hold is not None and k - j >= max_hold:
+            return k, c[k], "time_stop"
     return n - 1, c[n - 1], "end_of_data"
 
 
-def simulate_stock(
-    symbol: str,
-    df: pd.DataFrame,
-    plan: pd.DataFrame,
-    p: Params,
-    costs: Costs,
-    budget: Budget,
-    start: pd.Timestamp | None = None,
-    end: pd.Timestamp | None = None,
-) -> tuple[list[dict], Counter]:
+def simulate_stock(symbol, df, plan, p: Params, costs: Costs, budget: Budget, start=None, end=None,
+                   max_hold=None):
     """Turn the signal days of one stock into trades. Only signals dated between
     `start` and `end` are used; a trade may exit after `end`."""
     o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
@@ -59,8 +54,7 @@ def simulate_stock(
         mask = mask & (df.index <= end)
 
     dates, n = df.index, len(df)
-    trades: list[dict] = []
-    skipped: Counter = Counter()
+    trades, skipped = [], Counter()
     last_exit = -1
 
     for i in np.flatnonzero(mask):
@@ -88,7 +82,7 @@ def simulate_stock(
             skipped["unaffordable"] += 1
             continue
 
-        k, exit_price, reason = _walk(o, h, l, c, j, stop, target)
+        k, exit_price, reason = _walk(o, h, l, c, j, stop, target, max_hold)
         qty = sz.quantity
         rt = round_trip(open_j, exit_price, qty, costs)
         risk_amount = qty * (fill - stop)
